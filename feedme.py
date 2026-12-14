@@ -346,8 +346,10 @@ def parse_hidden_sizes(spec: str) -> list[int]:
     vals = [int(x.strip()) for x in spec.split(',') if x.strip()]
     if not vals:
         raise ValueError("hidden size list cannot be empty")
-    if any(v <= 0 or v > 255 for v in vals):
-        raise ValueError("hidden sizes must be in range 1..255")
+    # The Z80 loops count with 8-bit registers where 0 means 256, so 256 is
+    # the largest size they handle (and the default uses it).
+    if any(v <= 0 or v > 256 for v in vals):
+        raise ValueError("hidden sizes must be in range 1..256")
     return vals
 
 
