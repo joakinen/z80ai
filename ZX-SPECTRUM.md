@@ -135,6 +135,18 @@ single answer is left the rest is printed without running the network, which
 makes whole answers several times faster. The answers take memory: the
 builder stops with an error if the result does not fit a 48K.
 
+Train for it with the same file:
+
+```bash
+./feedme.py --answers answers.txt --hidden-sizes 256,192,96 -o model.pt < pairs.txt
+```
+
+With `--answers`, training keeps only the steps where the decoder has a real
+choice (more than one allowed character) and computes the loss over the
+allowed characters only, which is what the Z80 does when decoding. The
+network still writes letter by letter; it just spends its capacity on the
+letters that decide which answer comes out.
+
 ## Technical Details
 
 ### Memory Usage

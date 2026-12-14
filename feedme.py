@@ -296,6 +296,30 @@ def generate_response(model: AutoregressiveModel, query: str,
 
 
 
+def branching_examples(query: str, response: str, answers: List[str],
+                       query_encoder: 'TrigramEncoder', context_encoder: 'ContextEncoder'):
+    """Examples for constrained decoding (buildz80tap.py --answers).
+
+    With a fixed list of answers, only the steps where more than one character
+    can continue a still-possible answer need the network; the others are
+    forced. Returns (input, target, allowed-mask) for those steps only.
+    """
+    out = []
+    query_vec = query_encoder.encode(query)
+    full = response + "\x00"
+    for t in range(len(full)):
+        prefix = response[:t]
+        allowed = sorted({char_to_idx((a + "\x00")[t]) if (a + "\x00")[t] != "\x00" else EOS_IDX
+                          for a in answers if a.startswith(prefix)})
+        if len(allowed) < 2:
+            continue
+        mask = np.zeros(NUM_CHARS, dtype=bool)
+        mask[allowed] = True
+        target = char_to_idx(full[t]) if full[t] != "\x00" else EOS_IDX
+        out.append((np.concatenate([query_vec, context_encoder.encode(prefix)]), target, mask))
+    return out
+
+
 def parse_pair(line: str) -> Tuple[str, str] | None:
     """Parse a single line into (query, response) or None if invalid."""
     line = line.strip()
@@ -355,7 +379,8 @@ def parse_hidden_sizes(spec: str) -> list[int]:
 
 def train_chunked(chunk_size: int = 1000, epochs_per_chunk: int = 100, lr: float = 0.01,
                   save_best: bool = False, hidden_sizes: list[int] | None = None,
-                  checkpoint_file: str = 'command_model_autoreg.pt'):
+                  checkpoint_file: str = 'command_model_autoreg.pt',
+                  answers: List[str] | None = None):
     """Train incrementally on chunks of data from stdin."""
     global CHARSET, CHAR_TO_IDX, IDX_TO_CHAR, EOS_IDX, NUM_CHARS
     import sys
@@ -388,6 +413,11 @@ def train_chunked(chunk_size: int = 1000, epochs_per_chunk: int = 100, lr: float
     EOS_IDX = len(CHARSET) - 1
     NUM_CHARS = len(CHARSET)
     print(f"Charset ({NUM_CHARS} chars): {repr(CHARSET[:-1])} + EOS")
+    if answers:
+        unknown = sorted({r for _, r in all_pairs if r not in answers})
+        if unknown:
+            raise ValueError(f"Responses not in the answers list: {unknown[:5]}")
+        print(f"Constrained to {len(answers)} answers: training only the branching steps")
 
     query_encoder = TrigramEncoder(num_buckets=128)
     context_encoder = ContextEncoder(num_buckets=128, context_len=8)
@@ -436,13 +466,19 @@ def train_chunked(chunk_size: int = 1000, epochs_per_chunk: int = 100, lr: float
         # Generate examples for this chunk
         all_examples = []
         for query, response in chunk:
-            examples = create_training_examples(query, response, query_encoder, context_encoder)
+            if answers:
+                examples = branching_examples(query, response, answers, query_encoder, context_encoder)
+            else:
+                examples = create_training_examples(query, response, query_encoder, context_encoder)
             all_examples.extend(examples)
 
         print(f"Generated {len(all_examples)} character examples")
 
         X = torch.tensor(np.stack([ex[0] for ex in all_examples]), dtype=torch.float32)
         y = torch.tensor(np.array([ex[1] for ex in all_examples]), dtype=torch.long)
+        # Allowed characters per example: all of them unless constrained
+        allowed = (torch.tensor(np.stack([ex[2] for ex in all_examples])) if answers
+                   else torch.ones(len(all_examples), NUM_CHARS, dtype=torch.bool))
 
         # Train on this chunk
         optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
@@ -457,7 +493,7 @@ def train_chunked(chunk_size: int = 1000, epochs_per_chunk: int = 100, lr: float
 
                 quant_temp = 0.3 + 0.7 * min(1.0, epoch / (epochs_per_chunk * 0.8))
 
-                outputs = model(X, quant_temp=quant_temp)
+                outputs = model(X, quant_temp=quant_temp).masked_fill(~allowed, -1e9)
                 ce_loss = criterion(outputs, y)
                 quant_loss = model.compute_quantization_loss() * 0.10
                 overflow_loss = model.compute_total_overflow_penalty(X) * 0.03
@@ -470,7 +506,7 @@ def train_chunked(chunk_size: int = 1000, epochs_per_chunk: int = 100, lr: float
                     with torch.no_grad():
                         preds = outputs.argmax(dim=1)
                         acc = (preds == y).float().mean()
-                        int_outputs = model(X, use_int=True)
+                        int_outputs = model(X, use_int=True).masked_fill(~allowed, -1e9)
                         int_preds = int_outputs.argmax(dim=1)
                         int_acc = (int_preds == y).float().mean()
 
@@ -539,7 +575,14 @@ if __name__ == '__main__':
     parser.add_argument('--output', '-o', type=str, default='command_model_autoreg.pt',
                         help='Checkpoint output path')
     parser.add_argument('--chat', action='store_true', help='Interactive chat after training')
+    parser.add_argument('--answers', '-a', type=str, default=None,
+                        help='Allowed answers, one per line (same file as buildz80tap.py --answers): '
+                             'train only the steps where the constrained decoder has to choose')
     args = parser.parse_args()
+    answers = None
+    if args.answers:
+        with open(args.answers) as f:
+            answers = [l.strip().upper() for l in f if l.strip()]
 
     # If file specified, redirect stdin from file
     if args.file:
@@ -554,6 +597,7 @@ if __name__ == '__main__':
         save_best=args.save_best,
         hidden_sizes=hidden_sizes,
         checkpoint_file=args.output,
+        answers=answers,
     )
 
     # Interactive chat session
