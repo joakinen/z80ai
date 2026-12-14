@@ -32,6 +32,21 @@ MAX_OUTPUT_LEN = 50   # Maximum characters to generate
 ORG_ADDR = 0x6000
 
 
+def pack_fast_weights(weights: np.ndarray) -> bytes:
+    """Pack 2-bit weights for the fast layer loop: 4 per byte, first weight in
+    the top bits. Codes are chosen so two ADD A,A decode them through carry:
+    00 = 0, 01 = +1, 11 = -1, 10 = -2."""
+    code = {0: 0, 1: 1, -1: 3, -2: 2}
+    w = np.clip(np.rint(weights), -2, 1).astype(int)
+    assert w.shape[-1] % 4 == 0
+    out = bytearray()
+    for row in w.reshape(-1, w.shape[-1]):
+        for i in range(0, len(row), 4):
+            out.append((code[row[i]] << 6) | (code[row[i + 1]] << 4)
+                       | (code[row[i + 2]] << 2) | code[row[i + 3]])
+    return bytes(out)
+
+
 def pack_2bit_weights(weights: np.ndarray) -> bytes:
     """Pack 2-bit weights: 4 per byte, LSB first"""
     flat = weights.flatten()
@@ -165,7 +180,7 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     packed_weights = []
     biases = []
     for name in layer_names:
-        packed_weights.append(pack_2bit_weights(params[f'{name}_weight']))
+        packed_weights.append(pack_fast_weights(params[f'{name}_weight']))
         biases.append(params[f'{name}_bias'])
 
     b = Z80Builder(org=ORG_ADDR)
@@ -308,6 +323,10 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
 
     # === GENERATE: Main generation loop ===
     b.label('GENERATE')
+    b.di()
+    b.call('QPRE')
+    b.ld_iy_nn(0x5C3A)
+    b.ei()
     b.ld_a_n(MAX_OUTPUT_LEN)
     b.ld_mem_label_a('GENCNT')
 
@@ -537,132 +556,77 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     # Encode the initial spaces into context buckets
     b.jp('ENCODE_CTX')  # This will return for us
 
-    # === Generate layer dispatch stubs ===
-    for i in range(num_layers):
-        in_size = layer_sizes[i]
-        out_size = layer_sizes[i + 1]
+    # === Layers ===
+    # Layer 1 sees 128 query buckets + 128 context buckets. The query half
+    # does not change while answering, so QPRE computes bias + Wq.query once
+    # per question into QB, and LAYER1 only runs the context half.
+    half = input_size // 2
 
+    def dot_call(label, w, inp, nbytes, rows, init, out, shift):
+        b.label(label)
+        b.ld_hl_label(w); b.ld_mem_label_hl('D_W')
+        b.ld_hl_label(inp); b.ld_mem_label_hl('D_IN')
+        b.ld_hl_label(init); b.ld_mem_label_hl('D_INIT')
+        b.ld_hl_label(out); b.ld_mem_label_hl('D_OUT')
+        b.ld_a_n(nbytes); b.ld_mem_label_a('D_NB')
+        b.ld_a_n(rows & 0xFF); b.ld_mem_label_a('D_ROWS')
+        b.ld_a_n(1 if shift else 0); b.ld_mem_label_a('D_SHIFT')
+        b.jp('DOT')
+
+    dot_call('QPRE', 'WQ1', 'TOKBUF', half // 4, layer_sizes[1], 'BIAS1', 'QB', False)
+    for i in range(num_layers):
+        in_size, out_size = layer_sizes[i], layer_sizes[i + 1]
+        out_buf = 'OUTBUF' if i == num_layers - 1 else ('BUF_A' if (i + 1) % 2 == 1 else 'BUF_B')
         if i == 0:
-            in_buf = 'TOKBUF'
+            dot_call('LAYER1', 'WC1', 'TOKCTX', half // 4, out_size, 'QB', out_buf, True)
         else:
             in_buf = 'BUF_A' if (i % 2 == 1) else 'BUF_B'
+            dot_call(f'LAYER{i+1}', f'WTS{i+1}', in_buf, in_size // 4, out_size,
+                     f'BIAS{i+1}', out_buf, True)
 
-        if i == num_layers - 1:
-            out_buf = 'OUTBUF'
-        else:
-            out_buf = 'BUF_A' if ((i + 1) % 2 == 1) else 'BUF_B'
-
-        b.label(f'LAYER{i+1}')
-        b.ld_hl_label(f'WTS{i+1}')
-        b.ld_de_label(f'BIAS{i+1}')
-        b.ld_ix_label(in_buf)
-        b.ld_iy_label(out_buf)
-        b.ld_b_n(out_size if out_size <= 255 else 0)
-        b.ld_c_n(in_size if in_size <= 255 else 0)
-        if i == num_layers - 1:
-            pass  # Fall through
-        else:
-            b.jp('LAYER')
-
-    # === LAYER (neural network layer computation) ===
-    b.label('LAYER')
-    b.ld_mem_label_bc('SAVCNT')
-    b.ld_mem_label_hl('SAVW')
-    b.ld_mem_label_de('SAVB')
-
-    b.label('LNEUR')
-    b.push_bc()
-    b.ld_hl_nn(0)
-    b.ld_mem_label_hl('ACC')
-    b.push_ix()
-    b.pop_hl()
-    b.ld_mem_label_hl('CURIN')
-    b.ld_hl_mem_label('SAVW')
-    b.ld_a_mem_label('SAVCNT')
-    b.ld_b_a()
-    b.ld_c_n(0)
-
-    b.label('LWT')
-    b.push_bc()
-    b.ld_a_c()
-    b.and_n(0x03)
-    b.jr_nz('LSAME')
-    b.ld_hl_mem_label('SAVW')
-    b.ld_a_hl()
-    b.ld_mem_label_a('PACKED')
-    b.inc_hl()
-    b.ld_mem_label_hl('SAVW')
-
-    b.label('LSAME')
-    b.ld_a_mem_label('PACKED')
-    b.and_n(0x03)
-    b.sub_n(2)
-    b.ld_mem_label_a('WEIGHT')
-    b.ld_a_mem_label('PACKED')
-    b.rrca()
-    b.rrca()
-    b.ld_mem_label_a('PACKED')
-    b.ld_hl_mem_label('CURIN')
-    b.ld_e_hl()
-    b.inc_hl()
-    b.ld_d_hl()
-    b.inc_hl()
-    b.ld_mem_label_hl('CURIN')
-    b.ld_a_mem_label('WEIGHT')
-    b.call('MULADD')
-    b.pop_bc()
-    b.inc_c()
-    b.djnz('LWT')
-
-    b.ld_hl_mem_label('SAVB')
-    b.ld_e_hl()
-    b.inc_hl()
-    b.ld_d_hl()
-    b.inc_hl()
-    b.ld_mem_label_hl('SAVB')
-    b.ld_hl_mem_label('ACC')
-    b.add_hl_de()
-    b.ld_mem_label_hl('ACC')
-    b.sra_h()
-    b.rr_l()
-    b.sra_h()
-    b.rr_l()
-    b.ld_iyd_l(0)
-    b.ld_iyd_h(1)
-    b.inc_iy()
-    b.inc_iy()
-    b.pop_bc()
-    b.dec_b()
-    b.jp_nz('LNEUR')
-    b.ret()
-
-    # === MULADD ===
-    b.label('MULADD')
-    b.or_a()
-    b.jr_z('MA_RET')
-    b.jp_m('MA_NEG')
-    b.ld_hl_mem_label('ACC')
-    b.add_hl_de()
-    b.ld_mem_label_hl('ACC')
-    b.ret()
-
-    b.label('MA_NEG')
-    b.cp_n(0xFF)
-    b.jr_z('MA_N1')
-    b.ld_hl_mem_label('ACC')
-    b.or_a()
-    b.sbc_hl_de()
-    b.sbc_hl_de()
-    b.ld_mem_label_hl('ACC')
-    b.ret()
-
-    b.label('MA_N1')
-    b.ld_hl_mem_label('ACC')
-    b.or_a()
-    b.sbc_hl_de()
-    b.ld_mem_label_hl('ACC')
-
-    b.label('MA_RET')
+    # === DOT: out[r] = (init[r] + sum w[r][c] * in[c]) >> (2 if shift) ===
+    # BC = weights, IX = inputs, HL = accumulator, DE = input value,
+    # A = weight bits, A' = bytes left in the row. Needs interrupts off.
+    b.label('DOT')
+    b.ld_bc_mem_label('D_W')
+    b.label('DROW')
+    b.ld_hl_mem_label('D_INIT')
+    b.ld_e_hl(); b.inc_hl(); b.ld_d_hl(); b.inc_hl()
+    b.ld_mem_label_hl('D_INIT')
+    b.ld_hl_mem_label('D_IN')
+    b.push_hl(); b.pop_ix()
+    b.ex_de_hl()
+    b.ld_a_mem_label('D_NB')
+    b.ex_af_af()
+    b.label('DBYTE')
+    b.ld_a_bc(); b.inc_bc()
+    for k in range(4):
+        o = 2 * k
+        b.add_a_a(); b.jr_c(f'DN{k}')
+        b.add_a_a(); b.jr_nc(f'DE{k}')            # 00: zero, skip
+        b.emit(0xDD, 0x5E, o); b.emit(0xDD, 0x56, o + 1)  # ld e,(ix+o); ld d,(ix+o+1)
+        b.add_hl_de(); b.jr(f'DE{k}')            # 01: +1
+        b.label(f'DN{k}')
+        b.add_a_a()
+        b.emit(0xDD, 0x5E, o); b.emit(0xDD, 0x56, o + 1)
+        b.jr_nc(f'DM{k}')
+        b.or_a(); b.sbc_hl_de(); b.jr(f'DE{k}')  # 11: -1
+        b.label(f'DM{k}')
+        b.sbc_hl_de(); b.or_a(); b.sbc_hl_de()   # 10: -2 (carry clear here)
+        b.label(f'DE{k}')
+    b.ld_de_nn(8); b.emit(0xDD, 0x19)           # add ix,de
+    b.ex_af_af(); b.dec_a(); b.jr_z('DREND')
+    b.ex_af_af(); b.jp('DBYTE')
+    b.label('DREND')
+    b.ld_a_mem_label('D_SHIFT'); b.or_a(); b.jr_z('DNOSH')
+    b.sra_h(); b.rr_l(); b.sra_h(); b.rr_l()
+    b.label('DNOSH')
+    b.ex_de_hl()
+    b.ld_hl_mem_label('D_OUT')
+    b.ld_hl_e(); b.inc_hl(); b.ld_hl_d(); b.inc_hl()
+    b.ld_mem_label_hl('D_OUT')
+    b.ld_a_mem_label('D_ROWS'); b.dec_a(); b.ld_mem_label_a('D_ROWS')
+    b.jp_nz('DROW')
     b.ret()
 
     # === ReLU stubs ===
@@ -884,13 +848,13 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
             b.db(ord(c))
 
     # Variables
-    b.label('SAVCNT'); b.dw(0)
-    b.label('SAVW'); b.dw(0)
-    b.label('SAVB'); b.dw(0)
-    b.label('CURIN'); b.dw(0)
-    b.label('PACKED'); b.db(0)
-    b.label('WEIGHT'); b.db(0)
-    b.label('ACC'); b.dw(0)
+    b.label('D_W'); b.dw(0)
+    b.label('D_IN'); b.dw(0)
+    b.label('D_INIT'); b.dw(0)
+    b.label('D_OUT'); b.dw(0)
+    b.label('D_NB'); b.db(0)
+    b.label('D_ROWS'); b.db(0)
+    b.label('D_SHIFT'); b.db(0)
     b.label('MAXV'); b.dw(0)
     b.label('MAXI'); b.db(0)
     b.label('RESULT'); b.db(0)
@@ -908,16 +872,22 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.label('INPBUF'); b.ds(62)
 
     # Buffers
-    b.label('TOKBUF'); b.ds(input_size * 2)  # 256 buckets * 2 bytes
+    b.label('TOKBUF'); b.ds(input_size)      # 128 query buckets * 2 bytes
+    b.label('TOKCTX'); b.ds(input_size)      # 128 context buckets * 2 bytes
+    b.label('QB'); b.ds(layer_sizes[1] * 2)  # bias1 + query part of layer 1
     max_hidden = max(layer_sizes[1:-1]) if len(layer_sizes) > 2 else layer_sizes[1]
     b.label('BUF_A'); b.ds(max_hidden * 2)
     b.label('BUF_B'); b.ds(max_hidden * 2)
     b.label('OUTBUF'); b.ds(output_size * 2)
 
     # Weights and biases
+    w1 = params[f'{layer_names[0]}_weight']
+    b.label('WQ1'); b.db(*pack_fast_weights(w1[:, :input_size // 2]))
+    b.label('WC1'); b.db(*pack_fast_weights(w1[:, input_size // 2:]))
     for i in range(num_layers):
-        b.label(f'WTS{i+1}')
-        b.db(*packed_weights[i])
+        if i > 0:
+            b.label(f'WTS{i+1}')
+            b.db(*packed_weights[i])
 
         b.label(f'BIAS{i+1}')
         for v in biases[i]:
