@@ -120,6 +120,21 @@ BOT
 
 Type `!` to exit back to BASIC.
 
+## Constrained answers
+
+When the model should only ever say a fixed set of sentences, pass them to
+the builder, one per line:
+
+```bash
+./buildz80tap.py -m model.pt --answers answers.txt -o CHAT.TAP
+```
+
+At each step only characters that continue one of the answers still possible
+can win, so the output is always one of them, never a garbled mix. Once a
+single answer is left the rest is printed without running the network, which
+makes whole answers several times faster. The answers take memory: the
+builder stops with an error if the result does not fit a 48K.
+
 ## Technical Details
 
 ### Memory Usage

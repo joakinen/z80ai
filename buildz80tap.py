@@ -145,7 +145,7 @@ def build_tap_loader(org: int) -> bytes:
     return bytes(out)
 
 
-def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
+def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[str] | None = None):
     """Build the autoregressive inference for ZX Spectrum"""
 
     # Load model (supports both .pt and .npz formats)
@@ -330,7 +330,22 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.ld_a_n(MAX_OUTPUT_LEN)
     b.ld_mem_label_a('GENCNT')
 
+    if answers:
+        b.call('ANS_RESET')
+
     b.label('GENLOOP')
+    if answers:
+        # Constrained decoding: only characters that continue one of the
+        # allowed answers can win. With a single candidate left there is
+        # nothing to decide, so skip the network for this step.
+        b.call('ANS_CANDS')
+        b.ld_a_mem_label('NALLOW')
+        b.cp_n(1)
+        b.jr_nz('GEN_INFER')
+        b.ld_a_mem_label('LASTC')
+        b.ld_mem_label_a('RESULT')
+        b.jp('GEN_CHOSEN')
+        b.label('GEN_INFER')
     # The layers use IY as a pointer, but the 48K ROM interrupt handler
     # writes through IY (FRAMES, keyboard): no interrupts while it is in use.
     b.di()
@@ -341,9 +356,12 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
             b.call(f'RELU{i+1}')
 
     # Find best character
-    b.call('ARGMAX')
+    b.call('ARGMAX_ALLOWED' if answers else 'ARGMAX')
     b.ld_iy_nn(0x5C3A)  # The ROM print routine needs IY = ERR_NR
     b.ei()
+    if answers:
+        b.label('GEN_CHOSEN')
+        b.call('ANS_PRUNE')
 
     # Check for EOS
     b.ld_a_mem_label('RESULT')
@@ -697,6 +715,91 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.ld_mem_label_a('RESULT')
     b.ret()
 
+    if answers:
+        # === Allowed answers ===
+        # ANSTBL: per answer, a word pointer to its text (model character
+        # indices ending in EOS) and a byte that says if it is still possible.
+        def jp_cc(op, label):
+            b.emit(op); b.fixup_word(label)
+
+        b.label('ANS_RESET')
+        b.xor_a(); b.ld_mem_label_a('STEP')
+        b.ld_ix_label('ANSTBL'); b.ld_b_n(len(answers)); b.ld_de_nn(3)
+        b.label('AR_LP')
+        b.emit(0xDD, 0x36, 2, 1)                 # ld (ix+2),1
+        b.emit(0xDD, 0x19)                       # add ix,de
+        b.djnz('AR_LP')
+        b.ret()
+
+        # ALLOWED[c] = 1 for the next character of every live answer;
+        # NALLOW = how many different ones, LASTC = one of them.
+        b.label('ANS_CANDS')
+        b.ld_hl_label('ALLOWED'); b.ld_b_n(output_size); b.xor_a()
+        b.label('AC_CLR')
+        b.ld_hl_a(); b.inc_hl(); b.djnz('AC_CLR')
+        b.ld_mem_label_a('NALLOW')
+        b.ld_ix_label('ANSTBL'); b.ld_b_n(len(answers))
+        b.label('AC_LP')
+        b.emit(0xDD, 0x7E, 2)                    # ld a,(ix+2)
+        b.or_a(); b.jr_z('AC_NX')
+        b.ld_l_ixd(0); b.ld_h_ixd(1)
+        b.ld_a_mem_label('STEP'); b.ld_e_a(); b.ld_d_n(0); b.add_hl_de()
+        b.ld_e_hl()
+        b.ld_hl_label('ALLOWED'); b.add_hl_de()
+        b.ld_a_hl(); b.or_a(); b.jr_nz('AC_NX')
+        b.emit(0x36, 1)                          # ld (hl),1
+        b.ld_a_e(); b.ld_mem_label_a('LASTC')
+        b.ld_hl_label('NALLOW'); b.emit(0x34)    # inc (hl)
+        b.label('AC_NX')
+        b.ld_de_nn(3); b.emit(0xDD, 0x19)        # add ix,de
+        b.djnz('AC_LP')
+        b.ret()
+
+        # Drop the answers whose character at STEP is not RESULT; STEP++.
+        b.label('ANS_PRUNE')
+        b.ld_ix_label('ANSTBL'); b.ld_b_n(len(answers))
+        b.label('AP_LP')
+        b.emit(0xDD, 0x7E, 2); b.or_a(); b.jr_z('AP_NX')
+        b.ld_l_ixd(0); b.ld_h_ixd(1)
+        b.ld_a_mem_label('STEP'); b.ld_e_a(); b.ld_d_n(0); b.add_hl_de()
+        b.ld_a_mem_label('RESULT'); b.cp_hl(); b.jr_z('AP_NX')
+        b.emit(0xDD, 0x36, 2, 0)                 # ld (ix+2),0
+        b.label('AP_NX')
+        b.ld_de_nn(3); b.emit(0xDD, 0x19)
+        b.djnz('AP_LP')
+        b.ld_hl_label('STEP'); b.emit(0x34)      # inc (hl)
+        b.ret()
+
+        # Signed argmax of OUTBUF over the allowed characters only.
+        b.label('ARGMAX_ALLOWED')
+        b.ld_ix_label('OUTBUF'); b.ld_hl_label('ALLOWED')
+        b.ld_c_n(0); b.ld_b_n(output_size)
+        b.xor_a(); b.ld_mem_label_a('HAVE')
+        b.label('AA_LP')
+        b.ld_a_hl(); b.or_a(); b.jr_z('AA_NX')
+        b.emit(0xDD, 0x5E, 0); b.emit(0xDD, 0x56, 1)   # de = value
+        b.ld_a_mem_label('HAVE'); b.or_a(); b.jr_z('AA_TAKE')
+        b.push_hl()
+        b.ld_hl_mem_label('MAXV'); b.ex_de_hl()        # hl = value, de = max
+        b.or_a(); b.sbc_hl_de()
+        b.pop_hl()
+        b.jr_z('AA_NX')                                # ties: keep the first
+        jp_cc(0xEA, 'AA_OVF')                          # jp pe
+        jp_cc(0xFA, 'AA_NX')                           # jp m: smaller
+        b.jr('AA_TAKE2')
+        b.label('AA_OVF')
+        jp_cc(0xF2, 'AA_NX')                           # jp p: smaller
+        b.label('AA_TAKE2')
+        b.emit(0xDD, 0x5E, 0); b.emit(0xDD, 0x56, 1)
+        b.label('AA_TAKE')
+        b.ld_mem_label_de('MAXV')
+        b.ld_a_c(); b.ld_mem_label_a('RESULT')
+        b.ld_a_n(1); b.ld_mem_label_a('HAVE')
+        b.label('AA_NX')
+        b.inc_hl(); b.inc_ix(); b.inc_ix(); b.inc_c()
+        b.djnz('AA_LP')
+        b.ret()
+
     # === TOKENIZE (query into first 128 buckets) ===
     b.label('TOKENIZE')
     # Clear first 128 buckets of TOKBUF
@@ -848,6 +951,23 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
             b.db(ord(c))
 
     # Variables
+    if answers:
+        index = {c: i for i, c in enumerate(charset)}
+        b.label('STEP'); b.db(0)
+        b.label('NALLOW'); b.db(0)
+        b.label('LASTC'); b.db(0)
+        b.label('HAVE'); b.db(0)
+        b.label('ALLOWED'); b.ds(output_size)
+        b.label('ANSTBL')
+        for k in range(len(answers)):
+            b.emit(0x00, 0x00); b.fixups.append((len(b.code) - 2, f'ANS{k}', 'abs'))
+            b.db(1)
+        for k, text in enumerate(answers):
+            missing = sorted(set(c for c in text if c not in index))
+            if missing:
+                raise SystemExit(f"Answer {text!r} uses characters not in the charset: {missing}")
+            b.label(f'ANS{k}')
+            b.db(*[index[c] for c in text], eos_idx)
     b.label('D_W'); b.dw(0)
     b.label('D_IN'); b.dw(0)
     b.label('D_INIT'); b.dw(0)
@@ -903,11 +1023,20 @@ if __name__ == '__main__':
                         help='Model file to load')
     parser.add_argument('--output', '-o', type=str, default='CHAT.TAP',
                         help='Output .TAP file')
+    parser.add_argument('--answers', '-a', type=str, default=None,
+                        help='Text file with the allowed answers, one per line: '
+                             'the output is constrained to them')
     args = parser.parse_args()
 
     print("Building ZX Spectrum CHAT.TAP...\n")
 
-    b = build_autoreg(args.model)
+    answers = None
+    if args.answers:
+        with open(args.answers) as f:
+            answers = [l.strip().upper() for l in f if l.strip()]
+        print(f"Constrained to {len(answers)} answers")
+
+    b = build_autoreg(args.model, answers)
 
     # Show key addresses
     print("\nKey addresses:")
@@ -917,6 +1046,12 @@ if __name__ == '__main__':
 
     # Resolve labels
     b.resolve()
+
+    # From ORG_ADDR the block must end below the UDGs (0xFF58) on a 48K
+    end = ORG_ADDR + len(b.code)
+    if end > 0xFF58:
+        raise SystemExit(f"Too big for a 48K: ends at {end:#06x}, {end - 0xFF58} bytes past 0xFF58. "
+                         "Use smaller hidden layers or fewer answers.")
 
     # Build TAP file
     print(f"\nBuilding TAP file...")
