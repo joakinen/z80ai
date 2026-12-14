@@ -26,8 +26,10 @@ ZX_INPUT_LINE = 0x0F2C # Input line routine
 MAX_OUTPUT_LEN = 50   # Maximum characters to generate
 
 # Memory layout for ZX Spectrum 48K
-# We'll use high memory area starting at 32768 (0x8000)
-ORG_ADDR = 0x8000
+# Code + weights are ~40 KB, so they cannot start at 32768 (0x8000): that
+# would run past 0xFFFF. 24576 (0x6000) leaves room below for BASIC and the
+# stack (CLEAR 24575) and still fits under the UDGs at 0xFF58.
+ORG_ADDR = 0x6000
 
 
 def pack_2bit_weights(weights: np.ndarray) -> bytes:
@@ -104,6 +106,28 @@ def build_tap_data(data: bytes) -> bytes:
     tap_block.append(checksum)
 
     return bytes(tap_block)
+
+
+def _basic_number(n: int) -> bytes:
+    """BASIC number literal: digits + 0x0E + 5-byte small-integer form"""
+    return str(n).encode() + bytes([0x0E, 0, 0, n & 0xFF, n >> 8, 0])
+
+
+def build_tap_loader(org: int) -> bytes:
+    """BASIC autostart loader: 10 CLEAR org-1: LOAD "" CODE: RANDOMIZE USR org"""
+    line = (bytes([0xFD]) + _basic_number(org - 1) + b":" +       # CLEAR
+            bytes([0xEF]) + b'""' + bytes([0xAF]) + b":" +           # LOAD "" CODE
+            bytes([0xF9, 0xC0]) + _basic_number(org) + b"\r")       # RANDOMIZE USR
+    prog = bytes([0, 10]) + len(line).to_bytes(2, 'little') + line
+    header = bytes([0]) + b"z80ai     " + len(prog).to_bytes(2, 'little') \
+        + (10).to_bytes(2, 'little') + len(prog).to_bytes(2, 'little')
+    out = bytearray()
+    for flag, body in ((0x00, header), (0xFF, prog)):
+        chk = flag
+        for x in body:
+            chk ^= x
+        out += (len(body) + 2).to_bytes(2, 'little') + bytes([flag]) + body + bytes([chk])
+    return bytes(out)
 
 
 def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
@@ -209,8 +233,10 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.ld_mem_label_a('INPLEN')
 
     b.label('RI_LOOP')
-    # Wait for key press using ROM routine
-    b.call_addr(0x10A8)  # KEY_INPUT - waits for key, returns in A
+    # KEY-INPUT does not wait: with no new key it returns at once with A
+    # unchanged, so clear A first and let the checks below loop again.
+    b.xor_a()
+    b.call_addr(0x10A8)  # KEY_INPUT - returns key in A, or A unchanged
 
     # Check for ENTER (code 13)
     b.cp_n(13)
@@ -225,10 +251,12 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.jr_c('RI_LOOP')
 
     # Check if buffer full
-    b.push_af()
+    # Keep the key in C: POP AF would restore the flags of the previous
+    # compare, and B (max length) does not survive the ROM calls.
+    b.ld_c_a()
     b.ld_a_mem_label('INPLEN')
-    b.cp_b()
-    b.pop_af()
+    b.cp_n(62)
+    b.ld_a_c()
     b.jr_nc('RI_LOOP')  # Buffer full, ignore
 
     # Store character
@@ -284,6 +312,9 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
     b.ld_mem_label_a('GENCNT')
 
     b.label('GENLOOP')
+    # The layers use IY as a pointer, but the 48K ROM interrupt handler
+    # writes through IY (FRAMES, keyboard): no interrupts while it is in use.
+    b.di()
     # Run inference through all layers
     for i in range(num_layers):
         b.call(f'LAYER{i+1}')
@@ -292,6 +323,8 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt'):
 
     # Find best character
     b.call('ARGMAX')
+    b.ld_iy_nn(0x5C3A)  # The ROM print routine needs IY = ERR_NR
+    b.ei()
 
     # Check for EOS
     b.ld_a_mem_label('RESULT')
@@ -919,7 +952,8 @@ if __name__ == '__main__':
     print(f"\nBuilding TAP file...")
     tap_data = bytearray()
 
-    # Header block
+    # BASIC loader, then header block
+    tap_data.extend(build_tap_loader(ORG_ADDR))
     header = build_tap_header("CHAT", ORG_ADDR, len(b.code))
     tap_data.extend(header)
 
@@ -934,5 +968,4 @@ if __name__ == '__main__':
     print(f"Total code size: {len(b.code)} bytes ({len(b.code)/1024:.1f} KB)")
     print(f"TAP file size: {len(tap_data)} bytes")
     print(f"Saved to {args.output}")
-    print(f"\nLoad in ZX Spectrum with: LOAD \"\" CODE")
-    print(f"Then run with: RANDOMIZE USR {ORG_ADDR}")
+    print(f"\nLoad in ZX Spectrum with: LOAD \"\" (the BASIC loader runs it)")
