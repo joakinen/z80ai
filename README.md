@@ -52,7 +52,7 @@ Get running in under 5 minutes:
 **3. Run:**
 
 - **CP/M**: `iz-cpm CHAT.COM`
-- **ZX Spectrum**: `fuse --tape CHAT.TAP`, then `LOAD "" CODE` and `RANDOMIZE USR 32768`
+- **ZX Spectrum**: `fuse --tape CHAT.TAP`, then `LOAD ""` (see [ZX-SPECTRUM.md](ZX-SPECTRUM.md))
 
 For building from source or training your own models, see [TRAINING.md](TRAINING.md).
 

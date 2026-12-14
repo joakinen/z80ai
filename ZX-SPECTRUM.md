@@ -9,9 +9,10 @@ The ZX Spectrum 48K port adapts the CP/M version to use ZX Spectrum ROM routines
 ## Key Differences from CP/M Version
 
 ### Memory Layout
-- **Origin Address**: 0x8000 (32768) instead of 0x0100
-- Uses high memory to avoid overwriting BASIC system variables
-- Compatible with ZX Spectrum 48K memory map
+- **Origin Address**: 0x6000 (24576) instead of 0x0100
+- Code, buffers and weights take about 40 KB, so they cannot start at 0x8000
+  (that runs past 0xFFFF). From 0x6000 they end just below the UDGs at 0xFF58.
+- The TAP starts with a small BASIC loader: `CLEAR 24575: LOAD "" CODE: RANDOMIZE USR 24576`
 
 ### I/O Routines
 - **Character Output**: RST 0x10 (ROM print routine) instead of BDOS
@@ -75,11 +76,7 @@ Most ZX Spectrum emulators support TAP files:
    ```bash
    fuse --tape CHAT.TAP
    ```
-   Then in BASIC:
-   ```basic
-   LOAD "" CODE
-   RANDOMIZE USR 32768
-   ```
+   Then in BASIC type `LOAD ""` (the loader runs the program).
 
 2. **ZEsarUX**:
    - File → Load binary file → Select CHAT.TAP
@@ -100,17 +97,8 @@ Transfer TAP files to real ZX Spectrum using:
 
 ### Loading Instructions
 
-Once the TAP is loaded (via emulator or real hardware):
-
-```basic
-LOAD "" CODE
-```
-
-Wait for loading to complete, then run:
-
-```basic
-RANDOMIZE USR 32768
-```
+Type `LOAD ""` and start the tape. The BASIC loader reserves memory with
+`CLEAR`, loads the code at 24576 and runs it.
 
 The program will:
 1. Clear the screen
@@ -123,10 +111,10 @@ The program will:
 ```
 > hello
 HI
-> are you a robot
+> are you visible
 YES
-> do you dream
-MAYBE
+> what is your name
+BOT
 > !
 ```
 
@@ -136,33 +124,35 @@ Type `!` to exit back to BASIC.
 
 ### Memory Usage
 
-Typical memory layout for a 256→192→128→64 architecture:
-
-| Section | Size | Address Range | Description |
-|---------|------|---------------|-------------|
-| Code | ~5 KB | 0x8000-0x93FF | Z80 machine code |
-| Variables | ~100 bytes | 0x9400-0x9463 | Runtime variables |
-| Input Buffer | 62 bytes | 0x9464-0x94A1 | User input |
-| Token Buffer | 512 bytes | 0x94A2-0x96A1 | Trigram buckets (256 × 2) |
-| Hidden Buffers | ~800 bytes | 0x96A2-0x99C1 | Layer activations |
-| Output Buffer | 128 bytes | 0x99C2-0x9A41 | Character scores |
-| Weights | ~28 KB | 0x9A42-0xFFFF | 2-bit quantized weights |
-
-**Total**: ~35-40 KB (fits comfortably in 48K)
+For the tinychat model (256→256→192→128→40) the CODE block is about 40 KB
+from 0x6000: some 4 KB of code, variables and buffers (input, trigram
+buckets, the precomputed query part of layer 1, activations), then about
+36 KB of 2-bit weights. It ends near 0xFF40, so this is close to the largest
+model that fits a 48K; a bigger one needs smaller hidden layers.
 
 ### Performance
 
-On a 3.5 MHz Z80:
-- **Inference time**: ~1-2 seconds per character
-- **Input processing**: Near-instant
-- **Total response time**: 2-10 seconds for typical outputs
+Measured with `zxbench.py` (3.5 MHz, no memory contention) on tinychat:
+- **About 2.2 seconds per character**, plus one more step to decide the
+  answer has ended: a two-letter answer takes about 7 seconds.
+- A real 48K is somewhat slower, because part of the code and buffers sit in
+  contended memory (0x4000-0x7FFF).
+
+```bash
+./zxbench.py CHAT.TAP "hello" "what is your name"
+```
+
+`zxbench.py` is a small Z80 interpreter that runs the CODE block, stubs the
+ROM calls and counts T-states. It is also a quick way to check that a change
+gives the same answers.
 
 ### Compatibility
 
 **Tested on**:
-- ZX Spectrum 48K (original and +)
-- FUSE emulator
-- ZEsarUX emulator
+- JSSpeccy 3 (48K) with real-speed tape loading
+- `zxbench.py`
+
+Not yet tested on real hardware in this fork.
 
 **Should work on**:
 - ZX Spectrum 128K (48K mode)
@@ -215,13 +205,13 @@ To fit larger models or reduce memory usage:
 
 ### Speed
 
-The standard `buildz80tap.py` uses packed 2-bit weights (slower but smaller).
+`buildz80tap.py` keeps the weights packed at 2 bits, re-encoded so the inner
+loop decodes each one with two `ADD A,A` and skips zero weights (about 70% of
+them) in 27 T-states. The query half of layer 1 is computed once per question.
 
-For ~10x faster inference with larger file size:
-- Port `buildfastz80com.py` optimizations
-- Uses skip lists for non-zero weights
-- Trades ~5KB extra size for significant speed gain
-- Recommended for ZX Spectrum 128K
+The skip-list format of `buildfastz80com.py` would be faster still, but it
+needs about 5 KB more and does not fit a 48K with this model: it would need
+a 128K (paging) or smaller hidden layers.
 
 ## Troubleshooting
 
@@ -239,7 +229,7 @@ For ~10x faster inference with larger file size:
 
 ### Program crashes on run
 
-- Ensure using `RANDOMIZE USR 32768`
+- Load with `LOAD ""` so the BASIC loader runs `CLEAR 24575` first
 - Check model was built correctly
 - Verify sufficient memory (48K required)
 
