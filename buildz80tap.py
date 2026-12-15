@@ -145,7 +145,8 @@ def build_tap_loader(org: int) -> bytes:
     return bytes(out)
 
 
-def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[str] | None = None):
+def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[str] | None = None,
+                  abstain: str | None = None, margin: int = 0):
     """Build the autoregressive inference for ZX Spectrum"""
 
     # Load model (supports both .pt and .npz formats)
@@ -332,6 +333,8 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
 
     if answers:
         b.call('ANS_RESET')
+    if abstain:
+        b.ld_a_n(1); b.ld_mem_label_a('FIRSTD')
 
     b.label('GENLOOP')
     if answers:
@@ -359,6 +362,20 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.call('ARGMAX_ALLOWED' if answers else 'ARGMAX')
     b.ld_iy_nn(0x5C3A)  # The ROM print routine needs IY = ERR_NR
     b.ei()
+    if abstain:
+        # On the first decision only: if the winner beats the runner-up by
+        # less than the margin, the network is unsure. Say so and stop.
+        b.ld_a_mem_label('FIRSTD'); b.or_a(); b.jr_z('GEN_SURE')
+        b.xor_a(); b.ld_mem_label_a('FIRSTD')
+        b.call('MARGIN')
+        b.ld_de_nn(margin); b.or_a(); b.sbc_hl_de()
+        b.jr_nc('GEN_SURE')
+        b.ld_hl_label('ABSTXT')
+        b.label('ABS_LP')
+        b.ld_a_hl(); b.or_a(); b.ret_z()
+        b.push_hl(); b.rst(ZX_PRINT_A); b.pop_hl()
+        b.inc_hl(); b.jr('ABS_LP')
+        b.label('GEN_SURE')
     if answers:
         b.label('GEN_CHOSEN')
         b.call('ANS_PRUNE')
@@ -800,6 +817,23 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
         b.djnz('AA_LP')
         b.ret()
 
+    if abstain:
+        # HL = best - runner-up among the allowed characters: hide the
+        # winner from ALLOWED, run the argmax again, then put it back.
+        b.label('MARGIN')
+        b.ld_hl_mem_label('MAXV'); b.push_hl()
+        b.ld_a_mem_label('RESULT'); b.push_af()
+        b.ld_hl_label('ALLOWED'); b.ld_e_a(); b.ld_d_n(0); b.add_hl_de()
+        b.ld_hl_n(0)
+        b.call('ARGMAX_ALLOWED')
+        b.pop_af(); b.ld_mem_label_a('RESULT')
+        b.ld_hl_label('ALLOWED'); b.ld_e_a(); b.ld_d_n(0); b.add_hl_de()
+        b.ld_hl_n(1)
+        b.ld_hl_mem_label('MAXV'); b.ex_de_hl()        # de = runner-up
+        b.pop_hl(); b.ld_mem_label_hl('MAXV')         # hl = best
+        b.or_a(); b.sbc_hl_de()
+        b.ret()
+
     # === TOKENIZE (query into first 128 buckets) ===
     b.label('TOKENIZE')
     # Clear first 128 buckets of TOKBUF
@@ -957,6 +991,8 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
         b.label('NALLOW'); b.db(0)
         b.label('LASTC'); b.db(0)
         b.label('HAVE'); b.db(0)
+        if abstain:
+            b.label('FIRSTD'); b.db(0)
         b.label('ALLOWED'); b.ds(output_size)
         b.label('ANSTBL')
         for k in range(len(answers)):
@@ -968,6 +1004,8 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
                 raise SystemExit(f"Answer {text!r} uses characters not in the charset: {missing}")
             b.label(f'ANS{k}')
             b.db(*[index[c] for c in text], eos_idx)
+    if abstain:
+        b.label('ABSTXT'); b.db(*[ord(c) for c in abstain], 0)
     b.label('D_W'); b.dw(0)
     b.label('D_IN'); b.dw(0)
     b.label('D_INIT'); b.dw(0)
@@ -1026,7 +1064,14 @@ if __name__ == '__main__':
     parser.add_argument('--answers', '-a', type=str, default=None,
                         help='Text file with the allowed answers, one per line: '
                              'the output is constrained to them')
+    parser.add_argument('--abstain', type=str, default=None,
+                        help='With --answers: text to print instead of an answer when the '
+                             'network is unsure at its first decision')
+    parser.add_argument('--margin', type=int, default=20,
+                        help='With --abstain: minimum lead of the winner over the runner-up')
     args = parser.parse_args()
+    if args.abstain and not args.answers:
+        parser.error('--abstain needs --answers')
 
     print("Building ZX Spectrum CHAT.TAP...\n")
 
@@ -1036,7 +1081,7 @@ if __name__ == '__main__':
             answers = [l.strip().upper() for l in f if l.strip()]
         print(f"Constrained to {len(answers)} answers")
 
-    b = build_autoreg(args.model, answers)
+    b = build_autoreg(args.model, answers, args.abstain.upper() if args.abstain else None, args.margin)
 
     # Show key addresses
     print("\nKey addresses:")

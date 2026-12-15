@@ -302,3 +302,16 @@ fuse --tape CHAT.TAP
 ## License
 
 Same as main project: MIT or Apache-2.0
+
+## Abstaining when unsure (`--abstain`)
+
+With `--answers`, the network always picks one of the allowed answers, even
+for questions that have nothing to do with them. At the first decision the
+gap between the winning character and the runner-up is a usable measure of
+doubt. `--abstain TEXT` prints `TEXT` instead of an answer when that gap is
+below `--margin` (default 20):
+
+    python buildz80tap.py -m model.pt -a answers.txt --abstain "I CANNOT KNOW" --margin 20
+
+It costs one extra argmax pass and a subtraction on the Z80. Without
+`--abstain` the build is byte-for-byte the same as before.
