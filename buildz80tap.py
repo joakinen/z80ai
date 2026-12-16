@@ -3,7 +3,7 @@
 Build Z80 Autoregressive Character Generation for ZX Spectrum 48
 
 This generates Z80 machine code for ZX Spectrum 48:
-1. Tokenize query into first 128 buckets (trigram hashing)
+1. Tokenize query into 128 buckets (trigram hashing; --query-buckets for more)
 2. Initialize context (next 128 buckets) to zero
 3. Loop:
    a. Run neural network inference (256 inputs → 64 character outputs)
@@ -146,7 +146,7 @@ def build_tap_loader(org: int) -> bytes:
 
 
 def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[str] | None = None,
-                  abstain: str | None = None, margin: int = 0):
+                  abstain: str | None = None, margin: int = 0, nq: int = 128):
     """Build the autoregressive inference for ZX Spectrum"""
 
     # Load model (supports both .pt and .npz formats)
@@ -170,7 +170,9 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
             layer_sizes.append(w.shape[1])
         layer_sizes.append(w.shape[0])
 
-    input_size = layer_sizes[0]  # 256 (128 query + 128 context)
+    input_size = layer_sizes[0]  # nq query buckets + 128 context
+    assert nq & (nq - 1) == 0 and 128 <= nq <= 2048, f'--query-buckets must be a power of two from 128 to 2048, got {nq}'
+    assert input_size == nq + 128, f'model input is {input_size}, expected {nq} query buckets + 128 context'
     output_size = layer_sizes[-1]  # 64 characters
 
     print(f"Architecture: {' → '.join(map(str, layer_sizes))}")
@@ -446,7 +448,7 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.label('ENCODE_CTX')
     # Clear context buckets (last 128 of TOKBUF)
     b.ld_hl_label('TOKBUF')
-    b.ld_de_nn(256)  # 128 buckets * 2 bytes
+    b.ld_de_nn(nq * 2)  # query buckets * 2 bytes
     b.add_hl_de()
     b.ld_d_h()
     b.ld_e_l()
@@ -559,7 +561,7 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.add_hl_hl()  # *2 for word offset
     b.ld_de_label('TOKBUF')
     b.push_hl()
-    b.ld_hl_nn(256)
+    b.ld_hl_nn(nq * 2)
     b.add_hl_de()
     b.ex_de_hl()
     b.pop_hl()
@@ -595,7 +597,6 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     # Layer 1 sees 128 query buckets + 128 context buckets. The query half
     # does not change while answering, so QPRE computes bias + Wq.query once
     # per question into QB, and LAYER1 only runs the context half.
-    half = input_size // 2
 
     def dot_call(label, w, inp, nbytes, rows, init, out, shift):
         b.label(label)
@@ -608,12 +609,12 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
         b.ld_a_n(1 if shift else 0); b.ld_mem_label_a('D_SHIFT')
         b.jp('DOT')
 
-    dot_call('QPRE', 'WQ1', 'TOKBUF', half // 4, layer_sizes[1], 'BIAS1', 'QB', False)
+    dot_call('QPRE', 'WQ1', 'TOKBUF', nq // 4, layer_sizes[1], 'BIAS1', 'QB', False)
     for i in range(num_layers):
         in_size, out_size = layer_sizes[i], layer_sizes[i + 1]
         out_buf = 'OUTBUF' if i == num_layers - 1 else ('BUF_A' if (i + 1) % 2 == 1 else 'BUF_B')
         if i == 0:
-            dot_call('LAYER1', 'WC1', 'TOKCTX', half // 4, out_size, 'QB', out_buf, True)
+            dot_call('LAYER1', 'WC1', 'TOKCTX', 128 // 4, out_size, 'QB', out_buf, True)
         else:
             in_buf = 'BUF_A' if (i % 2 == 1) else 'BUF_B'
             dot_call(f'LAYER{i+1}', f'WTS{i+1}', in_buf, in_size // 4, out_size,
@@ -840,7 +841,7 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.ld_hl_label('TOKBUF')
     b.ld_de_label('TOKBUF')
     b.inc_de()
-    b.ld_bc_nn(255)  # 128 * 2 - 1
+    b.ld_bc_nn(nq * 2 - 1)
     b.ld_a_n(0)
     b.ld_hl_a()
     b.ldir()
@@ -945,13 +946,13 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.ld_b_n(0)
     b.add_hl_bc()
 
-    # bucket = L & 127 (first 128 buckets only)
-    b.ld_a_l()
-    b.and_n(127)
+    # bucket = hash & (nq - 1)
+    if nq <= 256:
+        b.ld_a_l(); b.and_n(nq - 1); b.ld_l_a(); b.ld_h_n(0)
+    else:
+        b.ld_a_h(); b.and_n((nq - 1) >> 8); b.ld_h_a()
 
     # TOKBUF[bucket] += 32
-    b.ld_l_a()
-    b.ld_h_n(0)
     b.add_hl_hl()
     b.push_de()
     b.ld_de_label('TOKBUF')
@@ -1030,18 +1031,27 @@ def build_autoreg(model_path: str = 'command_model_autoreg.pt', answers: list[st
     b.label('INPBUF'); b.ds(62)
 
     # Buffers
-    b.label('TOKBUF'); b.ds(input_size)      # 128 query buckets * 2 bytes
-    b.label('TOKCTX'); b.ds(input_size)      # 128 context buckets * 2 bytes
-    b.label('QB'); b.ds(layer_sizes[1] * 2)  # bias1 + query part of layer 1
+    # The query buckets are only read by QPRE, once per question, before any
+    # hidden layer runs: BUF_A and BUF_B can live in the same bytes.
     max_hidden = max(layer_sizes[1:-1]) if len(layer_sizes) > 2 else layer_sizes[1]
-    b.label('BUF_A'); b.ds(max_hidden * 2)
-    b.label('BUF_B'); b.ds(max_hidden * 2)
+    if nq * 2 >= 4 * max_hidden:
+        b.label('TOKBUF'); b.label('BUF_A'); b.ds(max_hidden * 2)
+        b.label('BUF_B'); b.ds(max_hidden * 2)
+        b.ds(nq * 2 - 4 * max_hidden)
+        b.label('TOKCTX'); b.ds(256)
+        b.label('QB'); b.ds(layer_sizes[1] * 2)
+    else:
+        b.label('TOKBUF'); b.ds(nq * 2)          # query buckets * 2 bytes
+        b.label('TOKCTX'); b.ds(256)             # 128 context buckets * 2 bytes
+        b.label('QB'); b.ds(layer_sizes[1] * 2)  # bias1 + query part of layer 1
+        b.label('BUF_A'); b.ds(max_hidden * 2)
+        b.label('BUF_B'); b.ds(max_hidden * 2)
     b.label('OUTBUF'); b.ds(output_size * 2)
 
     # Weights and biases
     w1 = params[f'{layer_names[0]}_weight']
-    b.label('WQ1'); b.db(*pack_fast_weights(w1[:, :input_size // 2]))
-    b.label('WC1'); b.db(*pack_fast_weights(w1[:, input_size // 2:]))
+    b.label('WQ1'); b.db(*pack_fast_weights(w1[:, :nq]))
+    b.label('WC1'); b.db(*pack_fast_weights(w1[:, nq:]))
     for i in range(num_layers):
         if i > 0:
             b.label(f'WTS{i+1}')
@@ -1067,6 +1077,8 @@ if __name__ == '__main__':
     parser.add_argument('--abstain', type=str, default=None,
                         help='With --answers: text to print instead of an answer when the '
                              'network is unsure at its first decision')
+    parser.add_argument('--query-buckets', type=int, default=128,
+                        help='query trigram buckets (power of two, default 128); the model input must be this + 128')
     parser.add_argument('--margin', type=int, default=20,
                         help='With --abstain: minimum lead of the winner over the runner-up')
     args = parser.parse_args()
@@ -1081,7 +1093,7 @@ if __name__ == '__main__':
             answers = [l.strip().upper() for l in f if l.strip()]
         print(f"Constrained to {len(answers)} answers")
 
-    b = build_autoreg(args.model, answers, args.abstain.upper() if args.abstain else None, args.margin)
+    b = build_autoreg(args.model, answers, args.abstain.upper() if args.abstain else None, args.margin, args.query_buckets)
 
     # Show key addresses
     print("\nKey addresses:")

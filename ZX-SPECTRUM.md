@@ -315,3 +315,25 @@ below `--margin` (default 20):
 
 It costs one extra argmax pass and a subtraction on the Z80. Without
 `--abstain` the build is byte-for-byte the same as before.
+
+## More query buckets (`--query-buckets`)
+
+The query is hashed into 128 buckets by default, so different trigrams often
+share a bucket and the network cannot tell them apart. `--query-buckets N`
+(a power of two, from 128 to 2048) hashes the query into `N` buckets instead;
+the context keeps its 128. The model's input layer must have `N + 128` inputs,
+and it must have been trained with the same hash (`h = h*31 + c` over 16 bits,
+then `h mod N`). `feedme.py` trains with 128; to try more buckets, the query
+encoder has to use the same `N`.
+
+    python buildz80tap.py -m model.npz -a answers.txt --query-buckets 512
+
+More buckets cost `N × first hidden layer` more weights, so on a 48K the
+hidden layers have to shrink to make room: 512 buckets with hidden layers of
+160, 128 and 96 take about the same space as 128 buckets with 256, 192 and 96.
+To fit, the query bucket buffer, which is only read once per question to
+precompute the query part of layer 1, shares its bytes with the activation
+buffers when it is large enough. Speed per character barely changes: the
+query part is computed once, and only the context part runs at each step.
+
+With the default of 128 the build is byte-for-byte the same as before.
